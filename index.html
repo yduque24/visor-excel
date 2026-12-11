@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Visor privado para Excel</title>
+<script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+<style>
+:root{color-scheme:light;--ink:#101418;--mute:#5b6670;--rule:#e3e7eb;--bg:#ffffff;--soft:#f3f5f7;--yel:#ffd84a}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{font:14px/1.45 "Segoe UI",system-ui,sans-serif;color:var(--ink);background:var(--bg);display:flex;flex-direction:column;overflow:hidden}
+#bar{display:flex;align-items:center;gap:10px;height:32px;padding:0 8px 0 12px;border-bottom:1px solid var(--rule);background:var(--soft);flex:none}
+#bar b{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+#bar span{font-size:12px;color:var(--mute);white-space:nowrap}
+button{font:600 13px "Segoe UI",system-ui,sans-serif;border:1px solid var(--rule);background:#fff;color:var(--ink);border-radius:5px;padding:5px 12px;cursor:pointer}
+button:hover{border-color:var(--mute)}
+button.main{background:var(--ink);color:#fff;border-color:var(--ink);padding:9px 16px}
+#stage{flex:1;position:relative;min-height:0}
+#frame{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff}
+#setup{position:absolute;inset:0;overflow:auto;padding:24px max(4vw,16px);display:grid;place-items:center;background:var(--soft)}
+.card{background:#fff;border:1px solid var(--rule);border-radius:10px;padding:24px;max-width:620px;width:100%}
+h1{font-size:24px;line-height:1.1;letter-spacing:-.02em;margin:0 0 6px}
+.lead{color:var(--mute);margin:0 0 18px}
+.opt{border:1px solid var(--rule);border-radius:8px;padding:16px;margin-top:12px}
+.opt h2{font-size:15px;margin:0 0 4px}
+.opt p{margin:0 0 12px;color:var(--mute);font-size:13px}
+#drop{border:2px dashed var(--rule);border-radius:8px;padding:18px;text-align:center;color:var(--mute);margin-bottom:10px}
+#drop.over{border-color:var(--ink);background:var(--soft);color:var(--ink)}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+input[type=url]{flex:1;min-width:200px;font:14px "Segoe UI",system-ui,sans-serif;padding:8px 10px;border:1px solid #c5ccd3;border-radius:5px}
+#msg{margin-top:14px;font-size:13px;font-weight:600;min-height:1.2em}
+#msg.err{color:#b3261e}
+.tag{display:inline-block;background:var(--yel);padding:1px 6px;border-radius:3px;font-size:12px;font-weight:700;color:#101418}
+</style>
+</head>
+<body>
+<div id="bar" hidden>
+  <b id="name"></b><span id="kind"></span>
+  <button id="change">Cambiar</button>
+</div>
+<div id="stage">
+  <iframe id="frame" hidden title="Contenido del visor" allow="fullscreen"></iframe>
+  <div id="setup">
+    <div class="card">
+      <h1>Visor privado para Excel</h1>
+      <p class="lead">Elige qué mostrar en este recuadro. Queda guardado en este libro y aparece solo cada vez que se abre.</p>
+      <div class="opt">
+        <h2>Archivo HTML guardado dentro del Excel <span class="tag">Privado</span></h2>
+        <p>El visor viaja dentro del .xlsx: solo lo ve quien tenga el archivo. No necesita ningún enlace.</p>
+        <div id="drop">Arrastra aquí un archivo .html</div>
+        <div class="row"><button class="main" id="pick">Elegir archivo HTML</button><input type="file" id="file" accept=".html,.htm,text/html" hidden></div>
+      </div>
+      <div class="opt">
+        <h2>Enlace web</h2>
+        <p>Para páginas en internet que permitan mostrarse dentro de otras aplicaciones. Las páginas que piden iniciar sesión suelen no cargar aquí.</p>
+        <div class="row"><input type="url" id="url" placeholder="https://..." inputmode="url"><button class="main" id="go">Mostrar enlace</button></div>
+      </div>
+      <div id="msg"></div>
+      <div class="row" style="margin-top:12px" id="cancelRow" hidden><button id="cancel">Volver al visor</button><button id="clear">Quitar del libro</button></div>
+    </div>
+  </div>
+</div>
+<script>
+{
+const $=id=>document.getElementById(id);
+const CH=200000;
+let office=false;
+// storage: Office document settings inside the workbook; localStorage when opened outside Excel (for testing)
+const store={
+  get(k){try{return office?Office.context.document.settings.get(k):JSON.parse(localStorage.getItem('vx_'+k))}catch(e){return null}},
+  set(k,v){if(office)Office.context.document.settings.set(k,v);else try{localStorage.setItem('vx_'+k,JSON.stringify(v))}catch(e){}},
+  del(k){if(office)Office.context.document.settings.remove(k);else try{localStorage.removeItem('vx_'+k)}catch(e){}},
+  save(){return new Promise((ok,no)=>{if(!office)return ok();Office.context.document.settings.saveAsync(r=>r.status==='succeeded'?ok():no(r.error))})}
+};
+async function gzip(str){
+  if(!window.CompressionStream)return 'raw:'+str;
+  const buf=await new Response(new Blob([str]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+  const b=new Uint8Array(buf);let s='';for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode.apply(null,b.subarray(i,i+8192));
+  return 'gz:'+btoa(s)}
+async function gunzip(data){
+  if(data.startsWith('raw:'))return data.slice(4);
+  const bin=atob(data.slice(3)),b=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)b[i]=bin.charCodeAt(i);
+  return await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).text()}
+function msg(t,err){$('msg').textContent=t;$('msg').className=err?'err':''}
+function clearStored(){const n=store.get('n')||0;for(let i=0;i<n;i++)store.del('c'+i);['n','mode','name','url','size'].forEach(k=>store.del(k))}
+function kb(n){return n>1048576?(n/1048576).toFixed(1)+' MB':Math.round(n/1024)+' KB'}
+function baseHref(){return location.href.replace(/[?#].*$/,'').replace(/[^/]*$/,'')}
+function showHtml(html,name,size){
+  if(!/<base\s/i.test(html))html=html.replace(/<head[^>]*>/i,m=>m+'<base href="'+baseHref()+'">');
+  const f=$('frame');f.removeAttribute('src');f.srcdoc=html;show(name,'Guardado en el libro, '+kb(size))}
+function showUrl(u){const f=$('frame');f.removeAttribute('srcdoc');f.src=u;show(u.replace(/^https?:\/\//,''),'Enlace web')}
+function show(name,kind){$('name').textContent=name;$('kind').textContent=kind;$('bar').hidden=false;$('frame').hidden=false;$('setup').hidden=true}
+function setup(canCancel){$('setup').hidden=false;$('frame').hidden=true;$('bar').hidden=true;$('cancelRow').hidden=!canCancel;msg('')}
+async function saveHtml(text,name){
+  msg('Guardando dentro del libro...');
+  const data=await gzip(text);
+  if(data.length>1800000){msg('El archivo comprimido ocupa '+kb(data.length)+'. Excel limita lo que un complemento guarda en el libro; usa un archivo más liviano.',true);return}
+  clearStored();const n=Math.ceil(data.length/CH);
+  for(let i=0;i<n;i++)store.set('c'+i,data.slice(i*CH,(i+1)*CH));
+  store.set('n',n);store.set('mode','html');store.set('name',name);store.set('size',text.length);
+  try{await store.save()}catch(e){msg('No se pudo guardar: '+(e&&e.message||e),true);return}
+  showHtml(text,name,text.length)}
+async function readFile(file){
+  if(!file)return;if(!/\.html?$/i.test(file.name)){msg('Elige un archivo .html',true);return}
+  saveHtml(await file.text(),file.name)}
+$('pick').onclick=()=>$('file').click();
+$('file').onchange=e=>readFile(e.target.files[0]);
+const d=$('drop');
+d.addEventListener('dragover',e=>{e.preventDefault();d.classList.add('over')});
+d.addEventListener('dragleave',()=>d.classList.remove('over'));
+d.addEventListener('drop',e=>{e.preventDefault();d.classList.remove('over');readFile(e.dataTransfer.files[0])});
+$('go').onclick=async()=>{const u=$('url').value.trim();if(!/^https:\/\//i.test(u)){msg('El enlace debe empezar por https://',true);return}
+  clearStored();store.set('mode','url');store.set('url',u);try{await store.save()}catch(e){msg('No se pudo guardar el enlace',true);return}showUrl(u)};
+$('url').addEventListener('keydown',e=>{if(e.key==='Enter')$('go').click()});
+$('change').onclick=()=>setup(true);
+$('cancel').onclick=()=>boot();
+$('clear').onclick=async()=>{clearStored();try{await store.save()}catch(e){}$('frame').removeAttribute('srcdoc');$('frame').removeAttribute('src');setup(false);msg('Quitado. Guarda el libro para confirmar.')};
+async function boot(){
+  const mode=store.get('mode');
+  try{
+    if(mode==='html'){const n=store.get('n');let s='';for(let i=0;i<n;i++)s+=store.get('c'+i)||'';showHtml(await gunzip(s),store.get('name')||'Visor',store.get('size')||s.length);return}
+    if(mode==='url'){showUrl(store.get('url'));return}
+  }catch(e){setup(true);msg('No se pudo abrir lo guardado: '+(e&&e.message||e),true);return}
+  setup(false)}
+function start(){boot()}
+if(window.Office&&Office.onReady)Office.onReady(info=>{office=!!(info&&info.host);start()});else start();
+}
+</script>
+</body>
+</html>
